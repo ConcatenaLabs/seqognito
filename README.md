@@ -117,6 +117,48 @@ installer, rather than only the JavaScript. It produces:
 | `Seqognito-<version>-linux-x86_64.AppImage` | |
 | `Seqognito-<version>-linux-amd64.deb` | |
 
+## Architecture
+
+The core invariant is that the renderer has no network access: it loads local files and talks only
+to the loopback gateway. Any new remote endpoint belongs in `gateway.cjs`, never as a direct
+`fetch` to a remote host from `ui/`.
+
+- `main.cjs` — Electron window setup, `onBeforeRequest` filter, CSP, and narrow IPC surface
+  (config, Tor, vault, gateway bases, and wasm bytes).
+- `preload.cjs` — `contextBridge` exposing the `window.seqognito` IPC API to the isolated renderer.
+- `tor.cjs` — dependency-free SOCKS5 client and circuit table. Each request carries a purpose that
+  becomes the SOCKS username so Tor assigns distinct circuits per purpose.
+- `gateway.cjs` — loopback HTTP proxy exposing four routes (`seq`, `btc`, `cj`, `sbtc`) behind a
+  per-run random path token, enforcing a closed set of purposes (`chain`, `cj-input`, `cj-output`,
+  `cj-poll`, `peg`) and stripping browser-identifying headers.
+- `store.cjs` — settings and the encrypted seed vault (scrypt + AES-256-GCM).
+- `ui/` — renderer modules: `chain.js` is the only place gateway URLs and purposes are named;
+  `mix.js` is the mixing engine; `seqwallet.js` and `btcwallet.js` handle the two chains; `app.js`
+  renders the UI screens.
+- `ui/blindsig.js`, `ui/coinjoin-protocol.js` — vendored from
+  [seqcj](https://github.com/ConcatenaLabs/seqcj) (byte-identical apart from the import path).
+  Apply protocol changes in `seqcj` first and re-sync them here rather than editing them directly.
+- `ui/btc.js` — vendored `@scure/btc-signer` bundle shared with the browser wallet; do not edit
+  directly.
+- `ui/pkg/` — untracked `lwk_wasm` build output produced by `npm run sync-wasm`.
+
+### Implementation notes
+
+- **Loading wasm from `file://`:** Chromium refuses `fetch` from `file://` documents, including for
+  local `.wasm` files. `main.cjs` reads `ui/pkg/lwk_wasm_bg.wasm` and serves the bytes over IPC
+  (`assets:wasm`) rather than running an HTTP server for the UI, so the window never needs an
+  origin.
+- **SOCKS5 handshake buffering:** `tor.cjs` uses a single buffered reader (`makeReader`) across the
+  SOCKS5 handshake. Attaching a fresh `data` listener per field and unshifting the remainder stalls
+  the socket after the greeting.
+- **Mix address cursor:** `wollet.address()` returns the same unused index until it is spent.
+  Drawing two mix addresses in a row without an explicit cursor reuses one address and re-links the
+  outputs, so `ui/mix.js` maintains an explicit address cursor.
+- **Transparent inputs only:** The coordinator refuses confidential inputs because blinding a round
+  requires every input's blinding factors, and revealing them would unblind that coin's history.
+- **Mixed-coin ledger:** A coin counts as mixed only if this wallet produced it in a mix round.
+  Blinded coins from ordinary payment change are not treated as mixed.
+
 ## Tests
 
 ```sh
@@ -130,6 +172,10 @@ proxy.
 
 The mixing protocol itself is tested in the seqcj repo, against a real node — including a run where
 the participant is driven through the same wasm calls this wallet makes.
+
+For end-to-end checks, run the application with `npm start`: in unpackaged development runs,
+`main.cjs` forwards renderer console output and load failures to the terminal so broken renderer
+module imports do not silently produce a blank window.
 
 ## Repository
 
